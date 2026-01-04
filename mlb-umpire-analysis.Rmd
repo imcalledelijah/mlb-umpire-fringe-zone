@@ -1,0 +1,221 @@
+---
+title: "Do Umpires Call More Borderline Strikes Depending on the Count?"
+author: "Elijah Amirianfar"
+date: "2024-05-12"
+output:
+  github_document:
+    toc: true
+    toc_depth: 2
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+set.seed(536)
+```
+
+## Summary
+
+This project asks whether umpires are more likely to call a **borderline (fringe-zone)** pitch a strike depending on the **count** (balls/strikes).
+
+**Approach**
+- Define a *fringe zone* around the strike-zone boundary (focus on borderline calls).
+- Fit **Random Forest** and **AdaBoost** classifiers using pitch characteristics (`pitch_type`, `release_speed`, `plate_x`, `plate_z`) plus a count-scenario feature (`strike_vs_ball`).
+- Compare models via **10-fold cross-validated log-likelihood**.
+- Simulate four count scenarios (control / advantage batter / advantage pitcher / full count) while holding pitch characteristics constant, and compare predicted strike probabilities.
+
+## Load data and define the fringe zone
+
+```{r}
+baseball_data <- read.csv("data/baseball.csv")
+if ("X" %in% names(baseball_data)) baseball_data <- subset(baseball_data, select = -X)
+
+# keep rows with pitch locations
+baseball_data <- na.omit(baseball_data)
+
+# focus on a reasonable plate region
+final_data <- baseball_data[
+  baseball_data$plate_x <=  1.3 & baseball_data$plate_x >= -1.3 &
+  baseball_data$plate_z <=  4.0 & baseball_data$plate_z >=  0.7, ]
+
+# fringe zone: a thin ring around the strike zone boundary
+fringe_zone <- final_data[
+  ((final_data$plate_x <=  1.0 & final_data$plate_x >=  0.9 &
+    final_data$plate_z <=  3.4 & final_data$plate_z >=  1.4)) |
+  ((final_data$plate_x <=  0.9 & final_data$plate_x >= -0.9 &
+    final_data$plate_z <=  1.7 & final_data$plate_z >=  1.4)) |
+  ((final_data$plate_x <= -0.9 & final_data$plate_x >= -1.0 &
+    final_data$plate_z <=  3.4 & final_data$plate_z >=  1.4)) |
+  ((final_data$plate_x <=  0.9 & final_data$plate_x >= -0.9 &
+    final_data$plate_z <=  3.4 & final_data$plate_z >=  3.1)), ]
+```
+
+### Visualize: full region vs fringe zone
+
+```{r fig.asp=.45}
+par(mfrow = c(1,2))
+
+plot(final_data$plate_x, final_data$plate_z,
+     col = ifelse(final_data$description == "called_strike", "red", "blue"),
+     xlab = "plate_x", ylab = "plate_z",
+     main = "All calls (filtered region)")
+rect(-1.0, 1.4,  1.0, 3.4, density = 0, col = "white")
+rect(-0.9, 1.7,  0.9, 3.1, density = 0, col = "white")
+
+plot(fringe_zone$plate_x, fringe_zone$plate_z,
+     col = ifelse(fringe_zone$description == "called_strike", "red", "blue"),
+     xlab = "plate_x", ylab = "plate_z",
+     main = "Fringe zone",
+     xlim = c(-1.3, 1.3), ylim = c(0.7, 4.0))
+```
+
+## Feature engineering: count scenarios
+
+We create a categorical feature `strike_vs_ball` to represent four scenarios:
+
+- `control`
+- `advantage_batter` (3 balls, ≤1 strike)
+- `advantage_pitcher` (≤2 balls, 2 strikes)
+- `full_count` (3 balls, 2 strikes)
+
+```{r}
+fringe_zone$strike_vs_ball <- "control"
+fringe_zone$strike_vs_ball[fringe_zone$balls == 3 & fringe_zone$strikes <= 1] <- "advantage_batter"
+fringe_zone$strike_vs_ball[fringe_zone$balls <= 2 & fringe_zone$strikes == 2] <- "advantage_pitcher"
+fringe_zone$strike_vs_ball[fringe_zone$balls == 3 & fringe_zone$strikes == 2] <- "full_count"
+
+fringe_zone$description    <- as.factor(fringe_zone$description)
+fringe_zone$pitch_type     <- as.factor(fringe_zone$pitch_type)
+fringe_zone$strike_vs_ball <- as.factor(fringe_zone$strike_vs_ball)
+
+table(fringe_zone$description)
+table(fringe_zone$strike_vs_ball)
+```
+
+## Modeling
+
+We compare:
+- **Random Forest** (`randomForest`)
+- **AdaBoost** (`adabag::boosting`)
+
+### Fit baseline models
+
+```{r}
+library(rpart)
+library(adabag)
+library(randomForest)
+
+set.seed(536)
+
+model.rf <- randomForest(
+  description ~ pitch_type + release_speed + plate_x + plate_z + strike_vs_ball,
+  data = fringe_zone,
+  ntree = 200, mtry = 3,
+  control = rpart.control(minsplit = 10, cp = 0.05)
+)
+
+model.ab <- boosting(
+  description ~ pitch_type + release_speed + plate_x + plate_z + strike_vs_ball,
+  data = fringe_zone,
+  mfinal = 100,
+  control = rpart.control(minsplit = 10, cp = 0.02)
+)
+
+table(model.rf$predicted)
+table(model.ab$class)
+```
+
+## 10-fold cross-validation (log-likelihood)
+
+We evaluate each model using 10-fold cross-validated log-likelihood. Higher (closer to 0) is better.
+
+```{r}
+clip01 <- function(p, eps = 1e-5) pmin(pmax(p, eps), 1 - eps)
+
+set.seed(536)
+
+n <- nrow(fringe_zone)
+CV.ind.mat <- matrix(sample(1:n, n, replace = FALSE), nrow = 10)
+
+CVLL.rf <- 0
+CVLL.ab <- 0
+
+for (k in 1:10) {
+  test_idx  <- CV.ind.mat[k, ]
+  train_idx <- setdiff(1:n, test_idx)
+
+  train.data <- fringe_zone[train_idx, ]
+  test.data  <- fringe_zone[test_idx, ]
+
+  rf_k <- randomForest(
+    description ~ pitch_type + release_speed + plate_x + plate_z + strike_vs_ball,
+    data = train.data,
+    ntree = 700, mtry = 3,
+    control = rpart.control(minsplit = 2, cp = 0.005)
+  )
+
+  ab_k <- boosting(
+    description ~ pitch_type + release_speed + plate_x + plate_z + strike_vs_ball,
+    data = train.data,
+    mfinal = 700,
+    control = rpart.control(minsplit = 8, cp = 0.0001)
+  )
+
+  y <- as.numeric(test.data$description) - 1
+
+  p.rf <- predict(rf_k, newdata = test.data, type = "prob")[, 2]
+  p.ab <- predict(ab_k, newdata = test.data)$prob[, 2]
+
+  p.rf <- clip01(p.rf)
+  p.ab <- clip01(p.ab)
+
+  CVLL.rf <- CVLL.rf + sum(y * log(p.rf) + (1 - y) * log(1 - p.rf))
+  CVLL.ab <- CVLL.ab + sum(y * log(p.ab) + (1 - y) * log(1 - p.ab))
+}
+
+cat("CV Log-Likelihood (Random Forest):", CVLL.rf, "\n")
+cat("CV Log-Likelihood (AdaBoost):", CVLL.ab, "\n")
+```
+
+## Scenario simulation
+
+We refit the **AdaBoost** model on the full fringe-zone dataset, then simulate each count scenario by setting
+`strike_vs_ball` to the scenario label for *every pitch* in the fringe zone. This isolates the impact of count context
+while holding pitch characteristics fixed.
+
+```{r}
+final_model <- boosting(
+  description ~ pitch_type + release_speed + plate_x + plate_z + strike_vs_ball,
+  data = fringe_zone,
+  mfinal = 700,
+  control = rpart.control(minsplit = 8, cp = 0.0001)
+)
+
+scenario_prob <- function(label) {
+  d <- fringe_zone
+  d$strike_vs_ball <- factor(label, levels = levels(fringe_zone$strike_vs_ball))
+  mean(predict(final_model, newdata = d)$prob[, 2])
+}
+
+probs <- data.frame(
+  scenario = c("control", "advantage_batter", "advantage_pitcher", "full_count"),
+  prob_called_strike = c(
+    scenario_prob("control"),
+    scenario_prob("advantage_batter"),
+    scenario_prob("advantage_pitcher"),
+    scenario_prob("full_count")
+  )
+)
+
+probs
+```
+
+## Interpretation
+
+If the four probabilities are very similar, that suggests the count has **limited impact** on borderline strike calls
+within this modeling setup. If they differ meaningfully, that would suggest the count influences borderline calls.
+
+## Next improvements (ideas)
+
+- Add covariates like umpire ID, catcher framing metrics, batter/pitcher handedness, and game state.
+- Try calibration plots and AUC/log-loss on held-out data.
+- Test alternative fringe-zone definitions and assess sensitivity.
